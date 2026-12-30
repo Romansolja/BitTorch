@@ -2,6 +2,16 @@
 
 BitTorch is a Bitcoin prediction tool that uses machine learning to forecast next-day price movements.
 
+## v3.1 Changes — Label Fix & Cleanup
+
+- **Fixed an off-by-one in the training labels**: models were trained on the return two days out but served as next-day. **Retrain before using v3.1**; older artifacts still load but carry the bug
+- **Only closed days are scored**: training, backfill and `update-actual-prices` no longer treat today's live price as a close
+- **"No change" baseline** (`zero_mae`) is now printed by the training script
+- **Shared feature code**: training and serving both use `app/features.py`
+- `/predict/next-day` fetches 90 days (was 60) so `model_agreement` has enough windows
+- `inference.py` is now a thin CLI over the prediction service
+- Added tests
+
 ## v3.0 Changes — Security & Robustness
 
 - **API-key auth** on every mutating/expensive route via `X-API-Key` header (fail-closed if unset)
@@ -34,7 +44,7 @@ BitTorch is a Bitcoin prediction tool that uses machine learning to forecast nex
 ```
 BitTorch/
 ├── main.py                    # Training: walk-forward + production artifacts
-├── inference.py               # Standalone inference module
+├── inference.py               # Command-line prediction
 ├── artifacts/                 # Production model artifacts
 │   ├── production_model.pth
 │   ├── ridge_baseline.pkl
@@ -46,6 +56,7 @@ BitTorch/
 │   ├── auth.py                # X-API-Key dependency
 │   ├── config.py              # dotenv-backed config + tunables
 │   ├── database.py            # SQLAlchemy models (tz-aware)
+│   ├── features.py            # Features shared by training + serving
 │   ├── schemas.py             # Pydantic models + validators
 │   ├── models/
 │   │   └── ml_models.py       # PyTorch LSTM
@@ -53,6 +64,7 @@ BitTorch/
 │       ├── prediction.py
 │       ├── price_updater.py
 │       └── yf_client.py       # timeout + UpstreamDataError wrapper
+├── tests/
 ├── data/
 │   └── bittorch.db            # SQLite (default)
 ├── .env.example
@@ -85,7 +97,7 @@ python main.py
 This will:
 - Download 5 years of BTC-USD data
 - Run 14-fold walk-forward validation
-- Train a Ridge baseline + LSTM production model on all data
+- Train a Ridge baseline + LSTM production model (latest 90 days held out for early stopping)
 - Save artifacts to `artifacts/` (including `training_cutoff` in `metadata.json`)
 
 ### 2. Standalone Inference
@@ -108,6 +120,12 @@ Public routes: `/` and `/health`. Every other route requires an `X-API-Key` head
 curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/predict/next-day
 ```
 
+### 4. Run the Tests
+
+```bash
+pytest
+```
+
 ## API Endpoints
 
 | Method | Endpoint | Auth | Description |
@@ -125,9 +143,9 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/predict/next-day
 | Code | Meaning |
 |---|---|
 | `200` | Success |
-| `400` | Client error (bad dates, range > 365 days, `start_date` inside `training_cutoff`) |
+| `400` | Client error (bad dates, `start_date` inside `training_cutoff`) |
 | `401` | Missing or invalid `X-API-Key` |
-| `422` | Pydantic schema validation (future `end_date`, pre-2014 `start_date`, reversed range) |
+| `422` | Pydantic schema validation (future `end_date`, pre-2014 `start_date`, reversed range, range > 365 days) |
 | `500` | Unexpected server/DB error (safe detail, no stack traces leaked) |
 | `503` | Model not loaded, or upstream yfinance unavailable |
 
@@ -198,7 +216,9 @@ Proper walk-forward simulation — for each day D, only data up to D is used to 
 **Target:** next-day log return
 **Validation:** expanding-window walk-forward, 14 folds
 
-### Latest walk-forward metrics (14 folds)
+### Walk-forward metrics (14 folds)
+
+**Measured before the v3.1 label fix.** Rerun `python main.py` for current numbers.
 
 | Model                 | MAE    | DirAcc |
 |-----------------------|--------|--------|
@@ -206,7 +226,7 @@ Proper walk-forward simulation — for each day D, only data up to D is used to 
 | Ridge (last timestep) | 0.0175 | 0.511  |
 | Persistence baseline  | 0.0259 | 0.479  |
 
-Ridge currently beats LSTM on directional accuracy — the LSTM's sequence context isn't adding signal on this feature set yet. Treat directional metrics with appropriate skepticism (a naïve-majority predictor can beat either on a trend-biased window).
+Treat directional metrics with skepticism: around 50% is a coin flip, and a naïve-majority predictor can beat either model on a trend-biased window. Compare MAE against the "no change" baseline too.
 
 ## Configuration (`.env`)
 

@@ -38,23 +38,7 @@ class PricePrediction(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
 
-class ModelMetrics(Base):
-    """Stores training metrics for each model version."""
-    __tablename__ = "model_metrics"
-
-    id = Column(Integer, primary_key=True, index=True)
-    model_version = Column(String)
-    train_date = Column(DateTime(timezone=True))
-    mse = Column(Float)
-    mae = Column(Float)
-    mape = Column(Float, nullable=True)
-    directional_accuracy = Column(Float, nullable=True)
-    baseline_improvement = Column(Float)
-
-
-# check_same_thread=False is a SQLite-only tuning (FastAPI may route a request
-# through a worker thread different from the one that opened the connection).
-# For any other driver (Postgres, MySQL, etc.) passing it raises at engine init.
+# SQLite only: FastAPI may use a connection from another thread
 _is_sqlite = DATABASE_URL.startswith("sqlite")
 _connect_args = {"check_same_thread": False} if _is_sqlite else {}
 engine = create_engine(DATABASE_URL, connect_args=_connect_args)

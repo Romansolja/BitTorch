@@ -20,8 +20,7 @@ def require_api_key(
             detail="API authentication is not configured",
         )
 
-    # compare_digest is constant-time in the content; naive `!=` short-circuits
-    # on the first differing byte and leaks a timing oracle on the key prefix.
+    # Constant-time compare, so timing can't leak the key
     if not api_key_header or not secrets.compare_digest(api_key_header, API_KEY):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

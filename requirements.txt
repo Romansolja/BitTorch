@@ -13,9 +13,6 @@ scikit-learn>=1.3
 yfinance>=0.2.33
 matplotlib>=3.7
 
-# HTTP (used for yfinance session with timeouts)
-requests>=2.31
-
 # Config
 python-dotenv>=1.0
 

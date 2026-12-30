@@ -12,7 +12,6 @@ from typing import List, Tuple, Dict, Optional
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import yfinance as yf
 
 import torch
 import torch.nn as nn
@@ -21,11 +20,10 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 
-def flatten_yf_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Flatten MultiIndex columns from yfinance."""
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df
+from app.features import FEATURE_CANDIDATES, make_features
+from app.models.ml_models import LSTMRegressor
+from app.services.yf_client import closed_bars, download as yf_download
+
 
 # -------------------------
 # Reproducibility
@@ -43,69 +41,8 @@ def set_seed(seed: int = 42, deterministic: bool = False) -> None:
 
 
 # -------------------------
-# Indicators / Features
+# Features
 # -------------------------
-def rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / (loss + 1e-12)
-    return 100.0 - (100.0 / (1.0 + rs))
-
-def make_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Builds feature table using returns (stationary) instead of raw price.
-    Target: next-day log return.
-    """
-    out = df.copy()
-
-    # Flatten MultiIndex columns if present (yfinance quirk)
-    if isinstance(out.columns, pd.MultiIndex):
-        out.columns = out.columns.get_level_values(0)
-
-    out["log_close"] = np.log(out["Close"])
-    out["ret1"] = out["log_close"].diff()
-
-    # Target = tomorrow's return
-    out["target_ret_next"] = out["ret1"].shift(-1)
-
-    # Lagged returns
-    out["ret_1"] = out["ret1"]
-    out["ret_2"] = out["ret1"].shift(1)
-    out["ret_3"] = out["ret1"].shift(2)
-
-    # Volatility
-    out["vol_7"] = out["ret1"].rolling(7).std()
-    out["vol_14"] = out["ret1"].rolling(14).std()
-
-    # Momentum
-    out["mom_7"] = out["log_close"].diff(7)
-    out["mom_14"] = out["log_close"].diff(14)
-
-    # RSI
-    out["rsi_14"] = rsi(out["Close"], 14)
-
-    # MA distance
-    ma_10 = out["Close"].rolling(10).mean()
-    ma_30 = out["Close"].rolling(30).mean()
-    out["ma10_dist"] = (out["Close"] - ma_10) / (ma_10 + 1e-12)
-    out["ma30_dist"] = (out["Close"] - ma_30) / (ma_30 + 1e-12)
-
-    # Range proxy
-    if {"High", "Low", "Close"}.issubset(out.columns):
-        out["hl_range"] = (out["High"] - out["Low"]) / (out["Close"] + 1e-12)
-    else:
-        out["hl_range"] = np.nan
-
-    # Volume change (may be spotty)
-    if "Volume" in out.columns:
-        out["vol_chg"] = np.log((out["Volume"] + 1.0) / (out["Volume"].shift(1) + 1.0))
-    else:
-        out["vol_chg"] = np.nan
-
-    return out
-
-
 def select_features(
     df: pd.DataFrame,
     candidates: List[str],
@@ -150,10 +87,11 @@ def select_features(
 # Sequences
 # -------------------------
 def create_sequences(X: np.ndarray, y: np.ndarray, seq_len: int) -> Tuple[np.ndarray, np.ndarray]:
+    """y is already shifted to t+1, so each window takes the label of its last row."""
     xs, ys = [], []
-    for i in range(len(X) - seq_len):
+    for i in range(len(X) - seq_len + 1):
         xs.append(X[i : i + seq_len])
-        ys.append(y[i + seq_len])
+        ys.append(y[i + seq_len - 1])
     return np.asarray(xs), np.asarray(ys)
 
 
@@ -170,29 +108,6 @@ class SeqDataset(Dataset):
 
     def __getitem__(self, idx):
         return self.X[idx], self.y[idx]
-
-
-# -------------------------
-# Model
-# -------------------------
-class LSTMRegressor(nn.Module):
-    def __init__(self, n_features: int, hidden: int = 64, layers: int = 2, dropout: float = 0.2):
-        super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=n_features,
-            hidden_size=hidden,
-            num_layers=layers,
-            batch_first=True,
-            dropout=dropout if layers > 1 else 0.0,
-        )
-        self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Linear(hidden, 1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.lstm(x)
-        last = out[:, -1, :]
-        last = self.dropout(last)
-        return self.fc(last)
 
 
 # -------------------------
@@ -219,7 +134,6 @@ def compute_baselines(y_true: np.ndarray, lastret: np.ndarray) -> Dict[str, floa
     zero = np.zeros_like(y_true)
     return {
         "zero_mae": mae(y_true, zero),
-        "zero_diracc": directional_accuracy(y_true, zero),
         "lastret_mae": mae(y_true, lastret),
         "lastret_diracc": directional_accuracy(y_true, lastret),
     }
@@ -318,28 +232,20 @@ def prepare_fold_data(
     ytr_raw = y_all[: fold.train_end]
     Xtr, ytr = create_sequences(Xtr_scaled, ytr_raw, seq_len)
 
-    # Val: prepend seq_len rows for context
-    val_start = max(0, fold.train_end - seq_len)
+    # Val: prepend seq_len - 1 rows for context
+    val_start = max(0, fold.train_end - seq_len + 1)
     Xva_scaled = scaler.transform(X_all[val_start : fold.val_end])
     yva_raw = y_all[val_start : fold.val_end]
     Xva, yva = create_sequences(Xva_scaled, yva_raw, seq_len)
 
-    # Test: prepend seq_len rows for context
-    test_start = max(0, fold.val_end - seq_len)
+    # Test: prepend seq_len - 1 rows for context
+    test_start = max(0, fold.val_end - seq_len + 1)
     Xte_scaled = scaler.transform(X_all[test_start : fold.test_end])
     yte_raw = y_all[test_start : fold.test_end]
     Xte, yte = create_sequences(Xte_scaled, yte_raw, seq_len)
 
-    # Baseline: "persistence" = predict last observed return (UNSCALED)
-    # For test sample i, target is y_all[test_start + seq_len + i]
-    # Last observed return is y_all[test_start + seq_len + i - 1]
-    if len(yte) > 0:
-        baseline_indices = np.arange(test_start + seq_len - 1, test_start + seq_len - 1 + len(yte))
-        # Clamp indices to valid range
-        baseline_indices = np.clip(baseline_indices, 0, len(y_all) - 1)
-        lastret_test = y_all[baseline_indices].copy()
-    else:
-        lastret_test = np.array([])
+    # Persistence baseline: last observed return at each window's end (UNSCALED)
+    lastret_test = df_feat["ret_1"].values[fold.val_end : fold.test_end].astype(np.float32)
 
     return FoldData(
         Xtr=Xtr, ytr=ytr,
@@ -467,13 +373,7 @@ def train_production(
     with open(os.path.join(out_dir, "feature_scaler.pkl"), "wb") as f:
         pickle.dump(data.scaler, f)
 
-    # Training cutoff = last date in the production training+validation window
-    # (df_feat[-1]). The scaler is fit on [:train_end] and the LSTM uses
-    # [train_end:val_end] only for early-stopping checkpoint selection — but
-    # the saved weights were chosen to minimize that val loss, so val dates
-    # have influenced the persisted model. Using df_feat[-1] (= val_end - 1)
-    # is the conservative choice: backfills on any earlier date could inflate
-    # metrics because the model was picked to perform well on that range.
+    # Cutoff includes the val window: early stopping picked weights on it
     date_col = "Date" if "Date" in df_feat.columns else "date"
     last_date = pd.to_datetime(df_feat[date_col].iloc[-1]).date()
 
@@ -505,22 +405,10 @@ def main():
 
     print("\nDownloading BTC-USD...")
     t0 = time.time()
-    df = yf.download("BTC-USD", period="5y", interval="1d", auto_adjust=True, progress=False)
-    df = flatten_yf_columns(df)
-    df = df.reset_index()
+    df = closed_bars(yf_download("BTC-USD", period="5y", interval="1d")).reset_index()
     print(f"Downloaded {len(df)} rows in {time.time() - t0:.1f}s")
 
     df_feat = make_features(df)
-
-    candidates = [
-        "ret_1", "ret_2", "ret_3",
-        "vol_7", "vol_14",
-        "mom_7", "mom_14",
-        "rsi_14",
-        "ma10_dist", "ma30_dist",
-        "hl_range",
-        "vol_chg",
-    ]
 
     n_raw = len(df_feat)
     segments = [
@@ -529,7 +417,7 @@ def main():
         (int(n_raw * 0.8), n_raw),
     ]
 
-    feature_cols = select_features(df_feat, candidates, max_nan_frac=0.05, segments=segments)
+    feature_cols = select_features(df_feat, FEATURE_CANDIDATES, max_nan_frac=0.05, segments=segments)
     df_feat = df_feat.dropna(subset=feature_cols + ["target_ret_next"]).reset_index(drop=True)
 
     n = len(df_feat)
@@ -575,6 +463,7 @@ def main():
             "diracc": directional_accuracy(y_true, y_pred),
             "base_mae": base["lastret_mae"],
             "base_diracc": base["lastret_diracc"],
+            "zero_mae": base["zero_mae"],
             "ridge_mae": mae(y_true, ridge_pred),
             "ridge_diracc": directional_accuracy(y_true, ridge_pred),
         }
@@ -583,6 +472,7 @@ def main():
         print(f"  LSTM  MAE: {row['mae']:.6f}  DirAcc: {row['diracc']:.3f}")
         print(f"  Ridge MAE: {row['ridge_mae']:.6f}  DirAcc: {row['ridge_diracc']:.3f}")
         print(f"  Base  MAE: {row['base_mae']:.6f}  DirAcc: {row['base_diracc']:.3f}")
+        print(f"  Zero  MAE: {row['zero_mae']:.6f}")
 
     res_df = pd.DataFrame(results)
     print("\n" + "=" * 70)
@@ -591,6 +481,7 @@ def main():
     print(f"\nAvg LSTM  MAE: {res_df['mae'].mean():.6f}  DirAcc: {res_df['diracc'].mean():.3f}")
     print(f"Avg Ridge MAE: {res_df['ridge_mae'].mean():.6f}  DirAcc: {res_df['ridge_diracc'].mean():.3f}")
     print(f"Avg Base  MAE: {res_df['base_mae'].mean():.6f}  DirAcc: {res_df['base_diracc'].mean():.3f}")
+    print(f"Avg Zero  MAE: {res_df['zero_mae'].mean():.6f}")
 
     print("\n" + "=" * 70)
     print("Training production model...")

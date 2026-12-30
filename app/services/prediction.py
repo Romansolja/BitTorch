@@ -17,58 +17,11 @@ from app.config import (
     SCALER_PATH,
     SEQUENCE_LENGTH,
 )
-from app.database import PricePrediction
+from app.features import make_features
 from app.models.ml_models import LSTMRegressor
-from app.services.yf_client import download as yf_download, flatten_multiindex
+from app.services.yf_client import download as yf_download
 
 logger = logging.getLogger(__name__)
-
-
-def rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    """Relative Strength Index - backward-looking only."""
-    delta = series.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / (loss + 1e-12)
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def make_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Build feature table (same as training). All rolling windows are backward-looking."""
-    out = df.copy()
-    out = flatten_multiindex(out)
-
-    if "Date" in out.columns:
-        out["date"] = pd.to_datetime(out["Date"]).dt.date
-
-    out["log_close"] = np.log(out["Close"])
-    out["ret1"] = out["log_close"].diff()
-    out["target_ret_next"] = out["ret1"].shift(-1)
-
-    out["ret_1"] = out["ret1"]
-    out["ret_2"] = out["ret1"].shift(1)
-    out["ret_3"] = out["ret1"].shift(2)
-
-    out["vol_7"] = out["ret1"].rolling(7).std()
-    out["vol_14"] = out["ret1"].rolling(14).std()
-
-    out["mom_7"] = out["log_close"].diff(7)
-    out["mom_14"] = out["log_close"].diff(14)
-
-    out["rsi_14"] = rsi(out["Close"], 14)
-
-    ma_10 = out["Close"].rolling(10).mean()
-    ma_30 = out["Close"].rolling(30).mean()
-    out["ma10_dist"] = (out["Close"] - ma_10) / (ma_10 + 1e-12)
-    out["ma30_dist"] = (out["Close"] - ma_30) / (ma_30 + 1e-12)
-
-    if {"High", "Low", "Close"}.issubset(out.columns):
-        out["hl_range"] = (out["High"] - out["Low"]) / (out["Close"] + 1e-12)
-
-    if "Volume" in out.columns:
-        out["vol_chg"] = np.log((out["Volume"] + 1.0) / (out["Volume"].shift(1) + 1.0))
-
-    return out
 
 
 class PredictionService:
@@ -227,6 +180,9 @@ class PredictionService:
         return float(same_sign / len(predictions))
 
     def save_prediction(self, prediction_data: dict, db) -> int:
+        # Imported here so the CLI runs without a database
+        from app.database import PricePrediction
+
         prediction_date = datetime.strptime(
             prediction_data["prediction_date"], "%Y-%m-%d"
         ).replace(tzinfo=timezone.utc)
@@ -247,6 +203,8 @@ class PredictionService:
         return db_prediction.id
 
     def get_prediction_history(self, db, limit: int = 10):
+        from app.database import PricePrediction
+
         return (
             db.query(PricePrediction)
             .order_by(PricePrediction.created_at.desc())
