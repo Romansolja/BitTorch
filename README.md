@@ -218,13 +218,14 @@ Proper walk-forward simulation — for each day D, only data up to D is used to 
 
 ### Walk-forward metrics (14 folds)
 
-**Measured before the v3.1 label fix.** Rerun `python main.py` for current numbers.
+Run date: 2026-12-30 (UTC), seed 42.
 
 | Model                 | MAE    | DirAcc |
 |-----------------------|--------|--------|
-| LSTM                  | 0.0176 | 0.490  |
-| Ridge (last timestep) | 0.0175 | 0.511  |
-| Persistence baseline  | 0.0259 | 0.479  |
+| LSTM                  | 0.0171 | 0.482  |
+| Ridge (last timestep) | 0.0170 | 0.493  |
+| Persistence baseline  | 0.0252 | 0.487  |
+| No change             | 0.0167 | n/a    |
 
 Treat directional metrics with skepticism: around 50% is a coin flip, and a naïve-majority predictor can beat either model on a trend-biased window. Compare MAE against the "no change" baseline too.
 
