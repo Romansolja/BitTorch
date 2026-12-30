@@ -68,8 +68,7 @@ class BackfillRequest(BaseModel):
     def _range_valid(self) -> "BackfillRequest":
         if self.end_date < self.start_date:
             raise ValueError("end_date must be >= start_date")
-        # Inclusive count — backfill_historical iterates `while current <= end`,
-        # so same-day [D, D] is 1 day, not 0.
+        # Inclusive: [D, D] is 1 day
         days = (self.end_date - self.start_date).days + 1
         if days > BACKFILL_MAX_DAYS:
             raise ValueError(

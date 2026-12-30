@@ -22,10 +22,7 @@ from app.services.prediction import prediction_service
 from app.services.price_updater import price_updater
 from app.services.yf_client import UpstreamDataError
 
-# Note: no logging.basicConfig() here — uvicorn/gunicorn configure the root
-# logger for production, and calling basicConfig at import time clobbers that.
-# If you want logs while running ad-hoc scripts, configure logging in your
-# entrypoint, not in the library module.
+# No basicConfig here: uvicorn owns the root logger
 logger = logging.getLogger(__name__)
 
 
@@ -92,10 +89,7 @@ def predict_next_day(save_to_db: bool = True, db: Session = Depends(get_db)):
             prediction["prediction_id"] = prediction_id
             prediction["saved"] = True
         except Exception:
-            # Explicit rollback: get_db() only rolls back when an exception
-            # propagates out of the route, but we're swallowing here so the
-            # session would otherwise be returned to the pool in a failed
-            # transaction state.
+            # Swallowed here, so get_db() won't roll back for us
             logger.exception("Failed to save prediction")
             db.rollback()
             prediction["saved"] = False

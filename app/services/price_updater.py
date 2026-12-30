@@ -11,7 +11,8 @@ from app.config import (
     BACKFILL_MAX_DAILY_RESULTS,
 )
 from app.database import PricePrediction
-from app.services.yf_client import download as yf_download
+from app.features import make_features
+from app.services.yf_client import closed_bars, download as yf_download
 
 if TYPE_CHECKING:
     from app.services.prediction import PredictionService
@@ -21,10 +22,12 @@ logger = logging.getLogger(__name__)
 
 class PriceUpdater:
     def update_actual_prices(self, db) -> dict:
+        # Target day must be over, otherwise a live price gets saved as the close
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         pending = (
             db.query(PricePrediction)
             .filter(PricePrediction.actual_price.is_(None))
-            .filter(PricePrediction.prediction_date <= datetime.now(timezone.utc))
+            .filter(PricePrediction.prediction_date < today)
             .all()
         )
 
@@ -33,14 +36,11 @@ class PriceUpdater:
 
         dates = [p.prediction_date.strftime("%Y-%m-%d") for p in pending]
         start = min(dates)
-        end = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+        end = today.strftime("%Y-%m-%d")  # exclusive
 
-        # yf_download raises UpstreamDataError on empty / outage — caller route
-        # maps that to 503.
         btc = yf_download("BTC-USD", start=start, end=end)
 
-        # Precompute {date_str: Close} once so the inner loop is O(1) per pred.
-        # groupby().last() is defensive against duplicate dates in the index.
+        # last() guards against duplicate dates
         close_by_date = (
             btc["Close"].groupby(btc.index.strftime("%Y-%m-%d")).last().to_dict()
         )
@@ -117,8 +117,6 @@ class PriceUpdater:
         For each day D, only data up to and including D is used to predict D+1.
         No future data leakage.
         """
-        from app.services.prediction import make_features
-
         if prediction_service.model is None:
             return {"error": "Model not loaded"}
 
@@ -146,15 +144,13 @@ class PriceUpdater:
         fetch_start = start_date - timedelta(days=buffer_days)
         fetch_end = end_date + timedelta(days=2)
 
-        # yf_download raises UpstreamDataError on empty / outage — caller route
-        # maps that to 503.
         df = yf_download(
             "BTC-USD",
             start=fetch_start.strftime("%Y-%m-%d"),
             end=fetch_end.strftime("%Y-%m-%d"),
             interval="1d",
         )
-        df = df.reset_index()
+        df = closed_bars(df).reset_index()
         df_feat = make_features(df)
 
         seq_len = prediction_service.seq_len
@@ -267,9 +263,7 @@ class PriceUpdater:
 
             current_date += timedelta(days=1)
 
-        # Batch insert — one commit for the whole backfill so a large range is
-        # atomic and N× faster than per-day commits. Only happens when the
-        # caller asked to store AND provided a db session AND we produced rows.
+        # One commit so the whole range is atomic
         actually_stored = False
         if store and db is not None and pending_inserts:
             db.add_all(pending_inserts)
@@ -305,9 +299,7 @@ class PriceUpdater:
             ridge_mae = float(np.mean(np.abs(ridge_pred_returns - actual_returns)))
             ridge_diracc = float(np.mean([r["ridge_direction_correct"] for r in results]))
 
-        # mae_improvement_vs_zero: None if the zero-prediction baseline is
-        # exactly 0 (all-zero actual returns). NaN would serialize as invalid
-        # JSON for strict parsers, so we surface the undefined case explicitly.
+        # None, not NaN, when undefined: NaN isn't valid JSON
         mae_improvement: Optional[float] = (
             (zero_mae - mae) / zero_mae if zero_mae > 0 else None
         )

@@ -10,12 +10,7 @@ _log = logging.getLogger(__name__)
 
 
 def _float_env(name: str, default: float) -> float:
-    """Parse a float from env with a safe default on missing/bad values.
-
-    Returning the default (with a warning) is preferable to raising at
-    import time because a misconfigured env var would otherwise prevent
-    the FastAPI app from starting and give no actionable log context.
-    """
+    """Parse a float from env; warn and use the default on bad values."""
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
@@ -56,7 +51,7 @@ RIDGE_PATH = ARTIFACTS_DIR / "ridge_baseline.pkl"
 SEQUENCE_LENGTH = 30
 
 # Prediction service tunables
-LATEST_FETCH_DAYS = 60          # days of recent data pulled for /predict/next-day
+LATEST_FETCH_DAYS = 90          # 30 warmup + 30 sequence + room for agreement windows
 CONFIDENCE_WINDOW = 30          # trailing returns used for confidence vol estimate
 
 # Backfill tunables
@@ -68,11 +63,7 @@ BACKFILL_FEATURE_MAX_ROLLING = 30       # longest rolling window inside make_fea
 # Data provider / HTTP
 YFINANCE_HTTP_TIMEOUT = _float_env("YFINANCE_HTTP_TIMEOUT", 10.0)
 
-# API security. If API_KEY is unset OR empty/whitespace-only (e.g. a bare
-# `API_KEY=` line in .env), `require_api_key` fails closed: every protected
-# route returns 503 (authentication not configured). Set API_KEY in .env
-# for local dev. Empty strings are treated as unset to avoid an accidentally
-# public API where `compare_digest("", "")` would otherwise succeed.
+# Unset or blank = fail closed: protected routes return 503
 API_KEY = _str_env("API_KEY")
 API_KEY_HEADER = "X-API-Key"
 
